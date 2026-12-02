@@ -735,10 +735,23 @@ class RaonKDAAttention(RaonRDABase):
         # verify step with spec (the plain one's pool contract never holds there).
         self.kda_sgl_fused = _sgl_on and _spec_k == 0
         self.use_recoverssm: bool = self.cache_config.use_kda_recoverssm
-        # This layer's verify records of a speculative step, allocated by its
-        # metadata builder.
-        self.recoverssm_records = None
         self.spec_query_len = 1 + _spec_k
+        # This layer's verify records of a speculative step. Allocated with the
+        # model so the memory profile that sizes the KV cache accounts for them.
+        self.recoverssm_records = None
+        if self.use_recoverssm:
+            from vllm.models.kimi_k3.nvidia.ops.recoverssm import (
+                KDARecoverSSMRecords,
+            )
+
+            self.recoverssm_records = KDARecoverSSMRecords.allocate(
+                vllm_config.scheduler_config.max_num_seqs,
+                self.local_num_heads,
+                self.spec_query_len,
+                self.head_dim,
+                vllm_config.model_config.dtype,
+                self.conv1d.weight.device,
+            )
         self.kda_sgl_fused_spec = _sgl_on and _spec_k > 0
         # The explicit variable is strict; the device profile only splits when
         # the fused decode step is available.
