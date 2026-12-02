@@ -175,6 +175,13 @@ __global__ __launch_bounds__(kThreads, (kSplit == 4 ? 4 : RAON_KDA_SPEC_MIN_BLOC
     const int* __restrict__ qsl,                                // [N + 1]
     const int* __restrict__ accepted,                           // [N]
     __nv_bfloat16* __restrict__ out, int64_t out_row,           // [T, P]
+    // RecoverSSM (rec_corr != nullptr): the checkpoint in idx[n, 0] is read
+    // and left untouched; row n of the verify records gets, per token, the
+    // correction u_t and the post-conv key and raw gate that the commit after
+    // sampling replays (vllm/models/kimi_k3/nvidia/ops/recoverssm.py).
+    float* __restrict__ rec_corr, int64_t rc_row,               // [R, H, Q, 128] fp32
+    __nv_bfloat16* __restrict__ rec_kg, int64_t rk_row,         // [R, H, Q, 256]
+    int rec_q,
     int P, float scale, float lower_bound, float eps) {
   constexpr int kRows = kD / kSplit;                          // value rows this block owns
   constexpr int kRowsPerThread = kRows / (kWarps * kRowGroups);  // 4 / 2 / 1
@@ -247,7 +254,12 @@ __global__ __launch_bounds__(kThreads, (kSplit == 4 ? 4 : RAON_KDA_SPEC_MIN_BLOC
 
   int dsts[kTMax];  // checkpoint slots, read once up front
 #pragma unroll
-  for (int t = 0; t < kTMax; ++t) dsts[t] = t < L ? idx[n * idx_row + t] : 0;
+  for (int t = 0; t < kTMax; ++t) {
+    dsts[t] = rec_corr == nullptr && t < L ? idx[n * idx_row + t] : 0;
+  }
+  // Records are written once per (head, token): by the cluster's first rank.
+  const bool rec_kg_mine = rec_corr != nullptr && rank == 0;
+  const int64_t rec_tok0 = (int64_t)h * rec_q;
 
   // ---- per-token scalars: beta sigmoid, RDA ratio --------------------------
   if (tid < L) {
@@ -345,6 +357,9 @@ __global__ __launch_bounds__(kThreads, (kSplit == 4 ? 4 : RAON_KDA_SPEC_MIN_BLOC
           sQraw[t * kD + d] = y;
         } else if (ci == 1) {
           sKraw[t * kD + d] = y;
+          if (rec_kg_mine) {
+            rec_kg[(int64_t)n * rk_row + (rec_tok0 + t) * (2 * kD) + d] = __float2bfloat16(y);
+          }
         } else {
           sV[t * kD + d] = bf16_round(y * sRatio[t]);  // RDA seam (bf16)
         }
@@ -358,6 +373,9 @@ __global__ __launch_bounds__(kThreads, (kSplit == 4 ? 4 : RAON_KDA_SPEC_MIN_BLOC
 #pragma unroll
       for (int t = 0; t < kTMax; ++t) {
         if (t >= L) break;
+        if (rec_kg_mine) {
+          rec_kg[(int64_t)n * rk_row + (rec_tok0 + t) * (2 * kD) + kD + d] = xs[task_i][t];
+        }
         const float gr = bf(xs[task_i][t]) + dtb;
         sDec[t * kQkTok + qk_pos(d)] = exp_front(lower_bound * sigmoid_front(exp_a * gr));
       }
@@ -426,6 +444,9 @@ __global__ __launch_bounds__(kThreads, (kSplit == 4 ? 4 : RAON_KDA_SPEC_MIN_BLOC
       }
       shk = group_sum(shk);
       const float vn = (sV[t * kD + row0 + lrow] - shk) * bt;
+      if (rec_corr != nullptr && kg == 0) {
+        rec_corr[(int64_t)n * rc_row + (rec_tok0 + t) * kD + row0 + lrow] = vn;
+      }
       float shq = 0.0f;
 #pragma unroll
       for (int j = 0; j < kVec; ++j) {
@@ -518,6 +539,8 @@ void run(torch::Tensor x,          // [T, 3P] bf16, last dim contiguous
          torch::Tensor qsl,        // [N + 1] int32
          torch::Tensor accepted,   // [>=N] int32
          torch::Tensor out,        // [T, H, 128] bf16
+         torch::Tensor rec_corr,   // RecoverSSM [R, H, Q, 128] fp32, or empty
+         torch::Tensor rec_kg,     // RecoverSSM [R, H, Q, 256] bf16, or empty
          int64_t N, double scale, double lower_bound, double eps, int64_t split) {
   using namespace raon_kda_spec;
   const int H = static_cast<int>(state.size(1));
@@ -534,7 +557,19 @@ void run(torch::Tensor x,          // [T, 3P] bf16, last dim contiguous
   TORCH_CHECK(idx.stride(1) == 1 && idx.dtype() == torch::kInt32, "idx int32 [N, T]");
   TORCH_CHECK(qsl.is_contiguous() && qsl.dtype() == torch::kInt32, "qsl int32");
   TORCH_CHECK(accepted.is_contiguous() && accepted.dtype() == torch::kInt32, "accepted int32");
-  const int tcols = static_cast<int>(idx.size(1));
+  const bool recover = rec_corr.numel() > 0;
+  if (recover) {
+    TORCH_CHECK(rec_corr.dtype() == torch::kFloat32 && rec_corr.is_contiguous() &&
+                    rec_corr.dim() == 4 && rec_corr.size(0) >= N && rec_corr.size(1) == H &&
+                    rec_corr.size(3) == kD,
+                "rec_corr fp32 [>=N, H, Q, 128] contiguous");
+    TORCH_CHECK(rec_kg.dtype() == torch::kBFloat16 && rec_kg.is_contiguous() &&
+                    rec_kg.dim() == 4 && rec_kg.size(0) >= N && rec_kg.size(1) == H &&
+                    rec_kg.size(2) == rec_corr.size(2) && rec_kg.size(3) == 2 * kD,
+                "rec_kg bf16 [>=N, H, Q, 256] contiguous");
+  }
+  // RecoverSSM keeps one checkpoint column; its verify width is the records' Q.
+  const int tcols = static_cast<int>(recover ? rec_corr.size(2) : idx.size(1));
   TORCH_CHECK(tcols >= 1 && tcols <= 8, "1..8 verify positions supported, got ", tcols);
   TORCH_CHECK(conv_pool.size(1) >= tcols + kW - 2, "conv pool narrower than T+2");
   TORCH_CHECK(split == 1 || split == 2 || split == 4, "split must be 1, 2 or 4");
@@ -573,6 +608,9 @@ void run(torch::Tensor x,          // [T, 3P] bf16, last dim contiguous
         (const int*)idx.data_ptr<int>(), idx.stride(0), (const int*)qsl.data_ptr<int>(),
         (const int*)accepted.data_ptr<int>(),
         reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), out.stride(0),
+        recover ? rec_corr.data_ptr<float>() : nullptr, recover ? rec_corr.stride(0) : 0,
+        recover ? reinterpret_cast<__nv_bfloat16*>(rec_kg.data_ptr()) : nullptr,
+        recover ? rec_kg.stride(0) : 0, tcols,
         P, static_cast<float>(scale), static_cast<float>(lower_bound),
         static_cast<float>(eps)));
   };

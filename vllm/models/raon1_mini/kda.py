@@ -734,14 +734,12 @@ class RaonKDAAttention(RaonRDABase):
         # Exactly one of the two kernels is armed: plain decode without spec,
         # verify step with spec (the plain one's pool contract never holds there).
         self.kda_sgl_fused = _sgl_on and _spec_k == 0
-        # RecoverSSM verifies off one checkpoint slot; the fused verify kernel
-        # writes the native one-slot-per-token layout.
         self.use_recoverssm: bool = self.cache_config.use_kda_recoverssm
         # This layer's verify records of a speculative step, allocated by its
         # metadata builder.
         self.recoverssm_records = None
         self.spec_query_len = 1 + _spec_k
-        self.kda_sgl_fused_spec = _sgl_on and _spec_k > 0 and not self.use_recoverssm
+        self.kda_sgl_fused_spec = _sgl_on and _spec_k > 0
         # The explicit variable is strict; the device profile only splits when
         # the fused decode step is available.
         if _kda_split_decode.explicit() and not self.kda_sgl_fused:

@@ -23,6 +23,11 @@ rolling window of length T+2 in ``idx[n, 0]``), which is also FlashInfer
 v0.7.1 ``packed_fused_kda_decode``'s contract.  Design notes and upstream
 anchors are in the kernel header.
 
+With RecoverSSM (``--use-replayssm``) the state is read from ``idx[n, 0]`` and
+not written: the kernel fills the request's verify records instead, in the
+format of ``kda_recoverssm_verify``, and the commit after sampling folds the
+accepted tokens into the checkpoint.
+
 Contract notes (not bitwise-exact against the unfused chain):
 bf16 rounding is kept at the unfused chain's seams but reduction order / FMA
 contraction differ from the Triton kernels, so outputs and checkpoints are
@@ -50,6 +55,7 @@ _SPLIT = int(os.environ.get("RAON_KDA_SGL_FUSED_SPEC_SPLIT", "0"))
 _ONE_WAVE_BLOCKS = 148
 
 _module = None
+_NO_RECORDS = torch.empty(0)
 _announced: set = set()
 _calls = [0]
 
@@ -189,7 +195,9 @@ def try_spec(
     H, D = self.local_num_heads, self.head_dim
     seg = H * D
     idx = m.spec_state_indices_tensor
-    tcols = idx.size(-1)
+    # RecoverSSM keeps one checkpoint column and records the verify window.
+    records = self.recoverssm_records if self.use_recoverssm else None
+    tcols = idx.size(-1) if records is None else self.spec_query_len
     conv_pool, state_pool = self.kv_cache
     if not (
         conv_pool.dim() == 3
@@ -271,6 +279,8 @@ def try_spec(
         qsl,
         accepted,
         out,
+        _NO_RECORDS if records is None else records.correction,
+        _NO_RECORDS if records is None else records.key_gate,
         n,
         prep["scale"],
         float(self.gate_lower_bound),
