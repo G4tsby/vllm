@@ -154,6 +154,10 @@ class CacheConfig:
     mamba backend; standard (non-speculative) decode only. In align mode flushes
     are most efficient when mamba_block_size is a multiple of replayssm_buffer_len,
     but this is not required."""
+    use_kda_recoverssm: bool = field(default=False, init=False)
+    """Whether KDA/RDA speculative decode uses RecoverSSM: the verify reads one
+    checkpoint state and the accepted tokens are folded in after sampling, so
+    no per-draft-token state blocks are reserved. Set from use_replayssm."""
 
     # Will be set after profiling.
     num_gpu_blocks: int | None = field(default=None, init=False)

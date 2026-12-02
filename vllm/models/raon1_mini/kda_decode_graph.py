@@ -272,7 +272,7 @@ def eligible(self, m):
 
 
 def gpu(self, x, g1, g2, beta, ratio, indices, out_shape):
-    conv, rec = self.kv_cache
+    conv, rec = self.kv_cache[:2]
     if not kda.is_conv_state_dim_first():
         conv = conv.transpose(-1, -2)
     weight = self.conv1d.weight.view(

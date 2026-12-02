@@ -8,11 +8,13 @@ metadata internally, so this builder omits the shared FLA chunk metadata
 construction.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
+from typing import TYPE_CHECKING
 
 import torch
 
+from vllm.config import VllmConfig
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -21,6 +23,10 @@ from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionBackend,
     GDNAttentionMetadata,
     GDNAttentionMetadataBuilder,
+)
+from vllm.v1.attention.backends.recoverssm_metadata import (
+    RecoverSSMMetadata,
+    RecoverSSMPostprocessMetadata,
 )
 from vllm.v1.attention.backends.utils import (
     NULL_BLOCK_ID,
@@ -32,6 +38,11 @@ from vllm.v1.kv_cache_interface import MambaSpec
 from .kda_spec_state import relabel_spec_decode_state
 from .kda_split_decode import attach_plan as attach_split_plan
 from .kda_vsplit import attach_mode
+
+if TYPE_CHECKING:
+    from vllm.models.kimi_k3.nvidia.ops.recoverssm import (
+        KDARecoverSSMCommitContext,
+    )
 
 
 @cache
@@ -233,11 +244,108 @@ def stage_spec_decode_metadata(
 
 
 @dataclass
-class RaonRDAMetadata(GDNAttentionMetadata):
-    pass
+class RDARecoverSSMAlignMetadata:
+    block_table: torch.Tensor
+    num_computed_tokens: torch.Tensor
+    block_size: int
+
+
+@dataclass
+class RDARecoverSSMCommitMetadata:
+    state_indices: torch.Tensor
+    query_start_loc: torch.Tensor
+    request_indices: torch.Tensor | None
+    align: RDARecoverSSMAlignMetadata | None
+
+
+@dataclass
+class RaonRDAMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
+    recoverssm_commit: RDARecoverSSMCommitMetadata | None = None
+    recoverssm_context: "KDARecoverSSMCommitContext | None" = field(
+        default=None, repr=False, compare=False
+    )
+
+    def commit_recoverssm_state(
+        self, num_accepted_tokens: torch.Tensor
+    ) -> RecoverSSMPostprocessMetadata | None:
+        commit = self.recoverssm_commit
+        if commit is None:
+            return None
+        context = self.recoverssm_context
+        assert context is not None
+        align = commit.align
+        context.commit(
+            num_accepted_tokens,
+            commit.state_indices[: self.num_spec_decodes, 0],
+            commit.query_start_loc[: self.num_spec_decodes + 1],
+            request_indices=commit.request_indices,
+            block_table=align.block_table if align is not None else None,
+            num_computed_tokens=(
+                align.num_computed_tokens if align is not None else None
+            ),
+            mamba_block_size=align.block_size if align is not None else None,
+        )
+        if align is None:
+            return None
+        return RecoverSSMPostprocessMetadata(
+            num_spec_decodes=self.num_spec_decodes,
+            request_indices=commit.request_indices,
+            block_table=align.block_table,
+            num_computed_tokens=align.num_computed_tokens,
+            block_size=align.block_size,
+        )
 
 
 class RaonRDAMetadataBuilder(GDNAttentionMetadataBuilder):
+    def __init__(
+        self,
+        kv_cache_spec: MambaSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.layer_names = layer_names
+        self.use_recoverssm = vllm_config.cache_config.use_kda_recoverssm
+        # Native spec keeps one state slot per verified token; RecoverSSM only
+        # the checkpoint slot.
+        self.spec_state_slots = 1 if self.use_recoverssm else self.num_spec + 1
+        self.recoverssm_num_accepted_tokens: torch.Tensor | None = None
+        self.recoverssm_context: KDARecoverSSMCommitContext | None = None
+        if self.use_recoverssm:
+            max_num_reqs = vllm_config.scheduler_config.max_num_seqs
+            self.spec_state_indices_tensor = torch.empty(
+                (max_num_reqs, 1),
+                dtype=torch.int32,
+                device=device,
+            )
+            # The commit after sampling leaves every request at conv offset 0,
+            # so the verify kernels always see the neutral acceptance count.
+            self.recoverssm_num_accepted_tokens = torch.ones(
+                max_num_reqs,
+                dtype=torch.int32,
+                device=device,
+            )
+
+    def _get_recoverssm_context(self) -> "KDARecoverSSMCommitContext":
+        context = self.recoverssm_context
+        if context is not None:
+            return context
+
+        from vllm.models.kimi_k3.nvidia.ops.recoverssm import (
+            KDARecoverSSMCommitContext,
+        )
+
+        forward_context = self.vllm_config.compilation_config.static_forward_context
+        layers = [forward_context[layer_name] for layer_name in self.layer_names]
+        context = KDARecoverSSMCommitContext.create(
+            layers,
+            spec_query_len=1 + self.num_spec,
+            max_num_reqs=self.vllm_config.scheduler_config.max_num_seqs,
+        )
+        self.recoverssm_context = context
+        return context
+
     def build(  # type: ignore[override]
         self,
         common_prefix_len: int,
@@ -246,12 +354,14 @@ class RaonRDAMetadataBuilder(GDNAttentionMetadataBuilder):
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
     ) -> RaonRDAMetadata:
-        num_decode_draft_tokens_cpu = relabel_spec_decode_state(
-            self,
-            common_attn_metadata,
-            num_accepted_tokens,
-            num_decode_draft_tokens_cpu,
-        )
+        if not self.use_recoverssm:
+            # RecoverSSM routes every active decode row to the verify itself.
+            num_decode_draft_tokens_cpu = relabel_spec_decode_state(
+                self,
+                common_attn_metadata,
+                num_accepted_tokens,
+                num_decode_draft_tokens_cpu,
+            )
         m = common_attn_metadata
         query_start_loc = m.query_start_loc
         query_start_loc_cpu = m.query_start_loc_cpu
@@ -273,13 +383,32 @@ class RaonRDAMetadataBuilder(GDNAttentionMetadataBuilder):
             num_spec_decodes = 0
         else:
             spec_sequence_masks_cpu = num_decode_draft_tokens_cpu >= 0
+            if self.use_recoverssm:
+                # Every active decode row verifies off its checkpoint, drafts or
+                # not: the plain decode kernels would skip the verify records.
+                assert m.is_prefilling is not None
+                assert m.is_prefilling.device.type == "cpu"
+                query_lens_cpu = query_start_loc_cpu.diff()
+                spec_sequence_masks_cpu = spec_sequence_masks_cpu | (
+                    (~m.is_prefilling) & (query_lens_cpu > 0)
+                )
+                spec_sequence_masks_cpu &= query_lens_cpu <= self.num_spec + 1
             # A nonnegative entry identifies a spec request. If no draft token
-            # was scheduled, process the whole batch as non-spec instead.
-            if num_decode_draft_tokens_cpu[spec_sequence_masks_cpu].sum().item() == 0:
+            # was scheduled, native spec processes the whole batch as non-spec
+            # instead. RecoverSSM must preserve its extended conv window.
+            if (
+                not self.use_recoverssm
+                and num_decode_draft_tokens_cpu[spec_sequence_masks_cpu].sum().item()
+                == 0
+            ):
                 spec_sequence_masks_cpu = None
                 num_spec_decodes = 0
             else:
                 num_spec_decodes = spec_sequence_masks_cpu.sum().item()
+                if num_spec_decodes == 0:
+                    spec_sequence_masks_cpu = None
+
+        spec_request_indices = None
 
         if num_spec_decodes == 0:
             # The runner orders ordinary decodes before prefills.
@@ -299,6 +428,16 @@ class RaonRDAMetadataBuilder(GDNAttentionMetadataBuilder):
             assert spec_sequence_masks_cpu is not None
             assert num_accepted_tokens is not None
             query_lens_cpu = query_start_loc_cpu.diff()
+            if (
+                self.use_recoverssm
+                and torch.any(
+                    query_lens_cpu[spec_sequence_masks_cpu] > self.num_spec + 1
+                ).item()
+            ):
+                raise ValueError(
+                    "RDA RecoverSSM speculative decode query length exceeds "
+                    f"its activation capacity ({self.num_spec + 1})"
+                )
             num_query_tokens = query_start_loc_cpu[-1].item()
 
             # Exclude zero-length cudagraph padding from request-indexed
@@ -335,7 +474,7 @@ class RaonRDAMetadataBuilder(GDNAttentionMetadataBuilder):
                 non_spec_token_indx = None
                 # Real requests precede trailing cudagraph padding.
                 spec_state_indices_tensor = block_table_tensor[
-                    :num_spec_decodes, : self.num_spec + 1
+                    :num_spec_decodes, : self.spec_state_slots
                 ]
                 non_spec_state_indices_tensor = None
                 # Padding trails real requests, so this prefix already contains
@@ -349,6 +488,13 @@ class RaonRDAMetadataBuilder(GDNAttentionMetadataBuilder):
                 spec_sequence_masks_gpu = async_tensor_h2d(
                     spec_sequence_masks_cpu, device=query_start_loc.device
                 )
+                if self.use_recoverssm:
+                    spec_request_indices = async_tensor_h2d(
+                        spec_sequence_masks_cpu.nonzero(as_tuple=True)[0].to(
+                            torch.int32
+                        ),
+                        device=query_start_loc.device,
+                    )
                 spec_token_masks = torch.repeat_interleave(
                     spec_sequence_masks_gpu,
                     query_lens,
@@ -364,7 +510,7 @@ class RaonRDAMetadataBuilder(GDNAttentionMetadataBuilder):
                 # Spec requests carry one state slot per speculative step;
                 # non-spec requests use only their current state slot.
                 spec_state_indices_tensor = block_table_tensor[
-                    spec_sequence_masks_cpu, : self.num_spec + 1
+                    spec_sequence_masks_cpu, : self.spec_state_slots
                 ]
                 non_spec_state_indices_tensor = block_table_tensor[
                     active_non_spec_mask_cpu, 0
@@ -410,12 +556,18 @@ class RaonRDAMetadataBuilder(GDNAttentionMetadataBuilder):
 
                 num_accepted_tokens = num_accepted_tokens[spec_sequence_masks_cpu]
 
+            if self.use_recoverssm:
+                assert self.recoverssm_num_accepted_tokens is not None
+                num_accepted_tokens = self.recoverssm_num_accepted_tokens[
+                    :num_spec_decodes
+                ]
+
         # Unlike the shared GDN layer, the RDA prefill wrapper prepares
         # its own chunk indices. Only causal-convolution metadata is needed here.
         nums_dict, batch_ptr, token_chunk_offset_ptr = None, None, None
         if num_prefills > 0:
             has_initial_state = m.compute_num_computed_tokens() > 0
-            if spec_sequence_masks_cpu is not None:
+            if num_spec_decodes > 0:
                 has_initial_state = has_initial_state[active_non_spec_mask_cpu]
                 assert non_spec_query_start_loc_cpu is not None
             nums_dict, batch_ptr, token_chunk_offset_ptr = (
@@ -436,7 +588,7 @@ class RaonRDAMetadataBuilder(GDNAttentionMetadataBuilder):
             and num_spec_decodes > 0
             and num_prefills == 0
             and num_decodes == 0
-            and num_spec_decodes <= self.decode_cudagraph_max_bs
+            and batch_size <= self.spec_state_indices_tensor.shape[0]
             and num_spec_decode_tokens <= self.decode_cudagraph_max_bs
         ):
             # Equivalent PyTorch staging:
@@ -473,6 +625,24 @@ class RaonRDAMetadataBuilder(GDNAttentionMetadataBuilder):
                 :batch_size
             ]
 
+        recoverssm_commit = None
+        if self.use_recoverssm and num_spec_decodes > 0:
+            assert spec_state_indices_tensor is not None
+            assert spec_query_start_loc is not None
+            align = None
+            if self.kv_cache_spec.mamba_cache_mode == "align":
+                align = RDARecoverSSMAlignMetadata(
+                    block_table=m.block_table_tensor,
+                    num_computed_tokens=m.compute_num_computed_tokens(),
+                    block_size=self.kv_cache_spec.block_size,
+                )
+            recoverssm_commit = RDARecoverSSMCommitMetadata(
+                state_indices=spec_state_indices_tensor,
+                query_start_loc=spec_query_start_loc,
+                request_indices=spec_request_indices,
+                align=align,
+            )
+
         metadata = RaonRDAMetadata(
             num_prefills=num_prefills,
             num_prefill_tokens=num_prefill_tokens,
@@ -493,6 +663,12 @@ class RaonRDAMetadataBuilder(GDNAttentionMetadataBuilder):
             nums_dict=nums_dict,
             batch_ptr=batch_ptr,
             token_chunk_offset_ptr=token_chunk_offset_ptr,
+            recoverssm_commit=recoverssm_commit,
+            recoverssm_context=(
+                self._get_recoverssm_context()
+                if recoverssm_commit is not None
+                else None
+            ),
         )
         attach_mode(self, common_attn_metadata, metadata)
         attach_split_plan(self, common_attn_metadata, metadata)

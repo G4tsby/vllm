@@ -368,7 +368,7 @@ class _LayerLedger:
                 "RAON_KDA_CPR_GRAPH_LEDGER: ring allocation reached inside a "
                 "capture — warmup did not exercise the CPR decode seam"
             )
-        conv, rec = self.module.kv_cache
+        conv, rec = self.module.kv_cache[:2]
         self.mgr.ensure_maps(rec.shape[0], q_row.device)
         n = self.mgr.capacity + 1
         c = self.mgr.chunk
@@ -494,7 +494,7 @@ class _LayerLedger:
         )
         fs = fs.clone()
         snapshots = cpr_snapshot(fs)
-        conv, rec = m.kv_cache
+        conv, rec = m.kv_cache[:2]
         for j, slot in enumerate(slots):
             tracker.entry[slot] = fs[j : j + 1]
             rec[slot] = snapshots[j]
@@ -536,7 +536,7 @@ class CPRGraphSlotTracker(CPRSlotTracker):
         # Maps are shape-independent — size them from the recurrent cache so
         # a prefill reset can bind rows even before the first decode append
         # (rings themselves are allocated from the first tail/append rows).
-        conv, rec = self.ledger.module.kv_cache
+        conv, rec = self.ledger.module.kv_cache[:2]
         mgr.ensure_maps(rec.shape[0], rec.device)
         row = mgr.bind(slot)
         if q_tail is not None and q_tail.shape[0] > 0:

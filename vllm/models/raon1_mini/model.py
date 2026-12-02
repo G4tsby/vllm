@@ -38,6 +38,7 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncCalculator,
+    MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -2221,30 +2222,43 @@ class Raon1MiniForCausalLM(nn.Module, SupportsEagle3, HasInnerState, IsHybrid):
     @classmethod
     def get_mamba_state_dtype_from_config(
         cls, vllm_config: VllmConfig
-    ) -> tuple[torch.dtype, torch.dtype]:
-        return raon_kda_state_dtype(
+    ) -> tuple[torch.dtype, ...]:
+        base_dtypes = raon_kda_state_dtype(
             vllm_config.model_config.dtype,
             vllm_config.cache_config.mamba_cache_dtype,
             num_speculative_tokens(vllm_config),
         )
+        if vllm_config.cache_config.use_kda_recoverssm:
+            return MambaStateDtypeCalculator.append_kda_recoverssm_record(
+                base_dtypes, vllm_config.model_config.dtype
+            )
+        return base_dtypes
 
     @classmethod
     def get_mamba_state_shape_from_config(
         cls, vllm_config: VllmConfig
-    ) -> tuple[tuple[int, int], tuple[int, int, int]]:
+    ) -> tuple[tuple[int, ...], ...]:
         hf_config = vllm_config.model_config.hf_config
-        num_spec = (
-            vllm_config.speculative_config.num_speculative_tokens
-            if vllm_config.speculative_config
-            else 0
-        )
-        return MambaStateShapeCalculator.kda_state_shape(
-            vllm_config.parallel_config.tensor_parallel_size,
-            hf_config.linear_attn_config["num_heads"],
-            hf_config.linear_attn_config["head_dim"],
+        num_spec = num_speculative_tokens(vllm_config)
+        tp_size = vllm_config.parallel_config.tensor_parallel_size
+        num_heads = hf_config.linear_attn_config["num_heads"]
+        head_dim = hf_config.linear_attn_config["head_dim"]
+        base_shapes = MambaStateShapeCalculator.kda_state_shape(
+            tp_size,
+            num_heads,
+            head_dim,
             conv_kernel_size=hf_config.linear_attn_config["short_conv_kernel_size"],
             num_spec=num_spec,
         )
+        if vllm_config.cache_config.use_kda_recoverssm:
+            return MambaStateShapeCalculator.append_kda_recoverssm_record(
+                base_shapes,
+                num_heads,
+                head_dim,
+                tp_world_size=tp_size,
+                spec_query_len=1 + num_spec,
+            )
+        return base_shapes
 
     @classmethod
     def get_mamba_state_copy_func(

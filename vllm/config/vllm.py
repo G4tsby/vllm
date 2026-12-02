@@ -2557,6 +2557,33 @@ class VllmConfig:
     @model_validator(mode="after")
     def validate_mamba_cached_kernel(self) -> "VllmConfig":
         if not self.cache_config.use_replayssm:
+            self.cache_config.use_kda_recoverssm = False
+            return self
+        # Raon-1 mini's RDA is a KDA recurrence with scaled values: with
+        # speculative decoding, --use-replayssm selects RecoverSSM for it
+        # instead of the Mamba2 ReplaySSM kernel.
+        self.cache_config.use_kda_recoverssm = (
+            self.model_config is not None
+            and self.model_config.architecture == "Raon1MiniForCausalLM"
+        )
+        if self.cache_config.use_kda_recoverssm:
+            if self.num_speculative_tokens <= 0:
+                raise ValueError(
+                    "Raon-1 mini supports --use-replayssm only with "
+                    "speculative decoding"
+                )
+            if self.cache_config.mamba_cache_mode not in ("none", "align"):
+                raise ValueError(
+                    "RecoverSSM supports only none and align Mamba cache modes"
+                )
+            if not self.use_v2_model_runner:
+                raise ValueError("RecoverSSM requires VLLM_USE_V2_MODEL_RUNNER=1")
+            if self.parallel_config.pipeline_parallel_size > 1:
+                raise ValueError(
+                    "RecoverSSM currently requires pipeline_parallel_size=1"
+                )
+            if self.mamba_config.backend != MambaBackendEnum.TRITON:
+                raise ValueError("RecoverSSM requires --mamba-backend triton")
             return self
         # ReplaySSM adds a 3-tensor ring to the mamba state; only models that
         # opt in (supports_replayssm) build a consistent shape on both the layer

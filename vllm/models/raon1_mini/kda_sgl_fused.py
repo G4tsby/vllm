@@ -238,7 +238,7 @@ def try_decode(
     H, D = self.local_num_heads, self.head_dim
     seg = H * D
 
-    conv_pool, state_pool = self.kv_cache
+    conv_pool, state_pool = self.kv_cache[:2]
     # Time-major [slots, width-1, conv_dim] pool (layout "SD", the default);
     # a DS pool would need a transposed kernel and does not occur here.
     if not (
