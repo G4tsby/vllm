@@ -306,6 +306,7 @@ class RaonRDAMetadataBuilder(GDNAttentionMetadataBuilder):
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.layer_names = layer_names
+        self.device = device
         self.use_recoverssm = vllm_config.cache_config.use_kda_recoverssm
         # Native spec keeps one state slot per verified token; RecoverSSM only
         # the checkpoint slot.
@@ -334,14 +335,24 @@ class RaonRDAMetadataBuilder(GDNAttentionMetadataBuilder):
 
         from vllm.models.kimi_k3.nvidia.ops.recoverssm import (
             KDARecoverSSMCommitContext,
+            KDARecoverSSMRecords,
         )
 
         forward_context = self.vllm_config.compilation_config.static_forward_context
         layers = [forward_context[layer_name] for layer_name in self.layer_names]
+        max_num_reqs = self.vllm_config.scheduler_config.max_num_seqs
+        for layer in layers:
+            # Rows are the step's speculative requests, not cache blocks.
+            layer.recoverssm_records = KDARecoverSSMRecords.allocate(
+                max_num_reqs,
+                layer.local_num_heads,
+                1 + self.num_spec,
+                layer.head_dim,
+                layer.kv_cache[0].dtype,
+                self.device,
+            )
         context = KDARecoverSSMCommitContext.create(
-            layers,
-            spec_query_len=1 + self.num_spec,
-            max_num_reqs=self.vllm_config.scheduler_config.max_num_seqs,
+            layers, spec_query_len=1 + self.num_spec, max_num_reqs=max_num_reqs
         )
         self.recoverssm_context = context
         return context

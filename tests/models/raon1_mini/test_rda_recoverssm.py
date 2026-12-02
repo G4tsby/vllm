@@ -19,6 +19,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_update
 from vllm.models.kimi_k3.nvidia.ops.recoverssm import (
     KDARecoverSSMCommitContext,
+    KDARecoverSSMRecords,
     kda_recoverssm_verify,
 )
 from vllm.models.raon1_mini.rda_recurrent import fused_recurrent_rda
@@ -63,9 +64,6 @@ def test_recoverssm_matches_native_spec_decode(accepted: list[int]):
     num_tokens = batch * Q
     conv_shape, state_shape = MambaStateShapeCalculator.kda_state_shape(
         1, H, D, conv_kernel_size=W, num_spec=NUM_SPEC
-    )
-    _, _, corr_shape, kg_shape = MambaStateShapeCalculator.append_kda_recoverssm_record(
-        (conv_shape, state_shape), H, D, tp_world_size=1, spec_query_len=Q
     )
 
     conv0 = torch.randn((NUM_BLOCKS, *conv_shape), device=dev, dtype=act)
@@ -114,11 +112,11 @@ def test_recoverssm_matches_native_spec_decode(accepted: list[int]):
 
     # RecoverSSM: one checkpoint slot, the accepted tokens folded in afterwards.
     conv_r, state_r = conv0.clone(), state0.clone()
-    corr = torch.zeros((NUM_BLOCKS, *corr_shape), device=dev)
-    kg = torch.zeros((NUM_BLOCKS, *kg_shape), device=dev, dtype=act)
+    records = KDARecoverSSMRecords.allocate(batch, H, Q, D, act, dev)
     blocks = slots[:, 0].contiguous()
     layer = SimpleNamespace(
-        kv_cache=(conv_r, state_r, corr, kg),
+        kv_cache=(conv_r, state_r),
+        recoverssm_records=records,
         A_log=A_log,
         dt_bias=dt_bias,
         local_num_heads=H,
@@ -141,8 +139,7 @@ def test_recoverssm_matches_native_spec_decode(accepted: list[int]):
             dt_bias=dt_bias,
             lower_bound=LOWER_BOUND,
             checkpoint_state=state_r,
-            correction_cache=corr,
-            kg_cache=kg,
+            records=records,
             query_start_loc=qsl,
             state_indices=blocks,
             spec_query_len=Q,

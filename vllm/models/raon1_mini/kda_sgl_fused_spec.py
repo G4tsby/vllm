@@ -190,7 +190,7 @@ def try_spec(
     seg = H * D
     idx = m.spec_state_indices_tensor
     tcols = idx.size(-1)
-    conv_pool, state_pool = self.kv_cache[:2]
+    conv_pool, state_pool = self.kv_cache
     if not (
         conv_pool.dim() == 3
         and conv_pool.size(1) >= tcols + 2

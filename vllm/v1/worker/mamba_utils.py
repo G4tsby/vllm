@@ -778,11 +778,7 @@ class MambaSpecDecodeGPUContext:
                 attention = forward_context[layer_name]
                 kv_caches: list[torch.Tensor] = attention.kv_cache
 
-                # Only the states with a copy function migrate between blocks;
-                # RecoverSSM's trailing verify records stay with their block.
-                for state_type_idx, state in enumerate(
-                    kv_caches[: len(mamba_state_copy_funcs)]
-                ):
+                for state_type_idx, state in enumerate(kv_caches):
                     # Base address
                     self.state_base_addrs[idx] = state.data_ptr()
 

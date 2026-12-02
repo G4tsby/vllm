@@ -737,6 +737,9 @@ class RaonKDAAttention(RaonRDABase):
         # RecoverSSM verifies off one checkpoint slot; the fused verify kernel
         # writes the native one-slot-per-token layout.
         self.use_recoverssm: bool = self.cache_config.use_kda_recoverssm
+        # This layer's verify records of a speculative step, allocated by its
+        # metadata builder.
+        self.recoverssm_records = None
         self.spec_query_len = 1 + _spec_k
         self.kda_sgl_fused_spec = _sgl_on and _spec_k > 0 and not self.use_recoverssm
         # The explicit variable is strict; the device profile only splits when
@@ -1656,7 +1659,7 @@ class RaonKDAAttention(RaonRDABase):
             ):
                 return
 
-        conv_state, recurrent_state, *recoverssm_records = self.kv_cache
+        conv_state, recurrent_state = self.kv_cache
         # The convolution kernels consume (..., dim, width - 1).
         if not is_conv_state_dim_first():
             conv_state = conv_state.transpose(-1, -2)
@@ -1739,10 +1742,7 @@ class RaonKDAAttention(RaonRDABase):
                     kda_recoverssm_verify,
                 )
 
-                if len(recoverssm_records) != 2:
-                    raise ValueError(
-                        "RDA RecoverSSM requires correction and key/gate buffers"
-                    )
+                assert self.recoverssm_records is not None
                 # v already carries the RDA scale, so the recorded corrections
                 # replay the same recurrence at commit.
                 core_attn_out_spec = kda_recoverssm_verify(
@@ -1755,8 +1755,7 @@ class RaonKDAAttention(RaonRDABase):
                     dt_bias=self.dt_bias,
                     lower_bound=self.gate_lower_bound,
                     checkpoint_state=recurrent_state,
-                    correction_cache=recoverssm_records[0],
-                    kg_cache=recoverssm_records[1],
+                    records=self.recoverssm_records,
                     query_start_loc=spec_cu_seqlens,
                     state_indices=spec_state_indices_tensor[: m.num_spec_decodes, 0],
                     spec_query_len=self.spec_query_len,
